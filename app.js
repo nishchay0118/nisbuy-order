@@ -1,182 +1,264 @@
+
 const express = require("express");
 
 const app = express();
-const PORT = process.env.PORT || 4000;
 
 app.use(express.json());
 
+const PORT = process.env.PORT || 4000;
+const INVENTORY_URL =
+  process.env.INVENTORY_URL || "http://localhost:3000";
+
 // Temporary in-memory order storage
 let orders = [];
-
 let nextOrderId = 1;
 
-// Allowed order statuses
-const allowedStatuses = [
+// Health check
+app.get("/", (req, res) => {
+  res.json({
+    service: "Nisbuy Order Service",
+    status: "running"
+  });
+});
+
+// Get all orders
+app.get("/orders", (req, res) => {
+  res.json(orders);
+});
+
+// Get order by ID
+app.get("/orders/:id", (req, res) => {
+  const order = orders.find(
+    o => o.id === Number(req.params.id)
+  );
+
+  if (!order) {
+    return res.status(404).json({
+      message: "Order not found"
+    });
+  }
+
+  res.json(order);
+});
+
+// Create order with Inventory integration
+app.post("/orders", async (req, res) => {
+  try {
+    const { customerName, items } = req.body;
+
+    if (
+      !customerName ||
+      !Array.isArray(items) ||
+      items.length === 0
+    ) {
+      return res.status(400).json({
+        message: "Customer name and order items are required"
+      });
+    }
+
+    // Validate and combine duplicate product IDs
+    const quantities = new Map();
+
+    for (const item of items) {
+      const productId = Number(item.productId);
+      const quantity = Number(item.quantity);
+
+      if (
+        !Number.isInteger(productId) ||
+        productId <= 0 ||
+        !Number.isInteger(quantity) ||
+        quantity <= 0
+      ) {
+        return res.status(400).json({
+          message: "Each item must have a valid productId and positive quantity"
+        });
+      }
+
+      quantities.set(
+        productId,
+        (quantities.get(productId) || 0) + quantity
+      );
+    }
+
+    // Fetch actual product details from Inventory
+    const verifiedItems = [];
+
+    for (const [productId, quantity] of quantities) {
+      const response = await fetch(
+        `${INVENTORY_URL}/products/${productId}`
+      );
+
+      if (response.status === 404) {
+        return res.status(404).json({
+          message: `Product ${productId} not found`
+        });
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          `Inventory returned HTTP ${response.status}`
+        );
+      }
+
+      const product = await response.json();
+
+      if (product.stock < quantity) {
+        return res.status(400).json({
+          message: `Insufficient stock for ${product.name}`,
+          availableStock: product.stock,
+          requestedQuantity: quantity
+        });
+      }
+
+      verifiedItems.push({
+        productId,
+        productName: product.name,
+        price: product.price,
+        quantity,
+        oldStock: product.stock,
+        newStock: product.stock - quantity
+      });
+    }
+
+    // Update Inventory stock
+    const updatedItems = [];
+
+    for (const item of verifiedItems) {
+      const response = await fetch(
+        `${INVENTORY_URL}/products/${item.productId}/stock`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            stock: item.newStock
+          })
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error(
+          `Failed to update stock for ${item.productName}: HTTP ${response.status}`
+        );
+      }
+
+      updatedItems.push(item);
+    }
+
+    // Save order only after stock updates succeed
+    const orderItems = verifiedItems.map(item => ({
+      productId: item.productId,
+      productName: item.productName,
+      price: item.price,
+      quantity: item.quantity
+    }));
+
+    const totalAmount = orderItems.reduce(
+      (total, item) =>
+        total + item.price * item.quantity,
+      0
+    );
+
+    const order = {
+      id: nextOrderId++,
+      customerName,
+      items: orderItems,
+      totalAmount,
+      status: "pending",
+      createdAt: new Date()
+    };
+
+    orders.push(order);
+
+    res.status(201).json({
+      message: "Order created successfully and inventory updated",
+      order
+    });
+
+  } catch (error) {
+    console.error("Order creation error:", error);
+
+    res.status(502).json({
+      message: "Order could not be completed",
+      error: error.message
+    });
+  }
+});
+
+// Update order status
+app.patch("/orders/:id/status", (req, res) => {
+  const order = orders.find(
+    o => o.id === Number(req.params.id)
+  );
+
+  if (!order) {
+    return res.status(404).json({
+      message: "Order not found"
+    });
+  }
+
+  const allowedStatuses = [
     "pending",
     "confirmed",
     "shipped",
     "delivered",
     "cancelled"
-];
+  ];
 
-// Health check
-app.get("/", (req, res) => {
-    res.json({
-        message: "Nisbuy Order Service is running",
-        status: "healthy"
+  const { status } = req.body;
+
+  if (!allowedStatuses.includes(status)) {
+    return res.status(400).json({
+      message: "Invalid order status"
     });
-});
+  }
 
-// Get all orders
-app.get("/orders", (req, res) => {
-    res.json(orders);
-});
+  order.status = status;
 
-// Get order by ID
-app.get("/orders/:id", (req, res) => {
-    const id = Number(req.params.id);
-
-    const order = orders.find(o => o.id === id);
-
-    if (!order) {
-        return res.status(404).json({
-            message: "Order not found"
-        });
-    }
-
-    res.json(order);
-});
-
-// Create new order
-app.post("/orders", (req, res) => {
-    const { customerName, items } = req.body;
-
-    // Validate customer name
-    if (
-        typeof customerName !== "string" ||
-        customerName.trim() === ""
-    ) {
-        return res.status(400).json({
-            message: "Valid customerName is required"
-        });
-    }
-
-    // Validate items array
-    if (!Array.isArray(items) || items.length === 0) {
-        return res.status(400).json({
-            message: "Order must contain at least one item"
-        });
-    }
-
-    // Validate every item
-    for (const item of items) {
-        if (
-            !Number.isInteger(item.productId) ||
-            item.productId <= 0 ||
-            !Number.isInteger(item.quantity) ||
-            item.quantity <= 0 ||
-            typeof item.productName !== "string" ||
-            item.productName.trim() === "" ||
-            typeof item.price !== "number" ||
-            !Number.isFinite(item.price) ||
-            item.price <= 0
-        ) {
-            return res.status(400).json({
-                message: "Invalid order item. Each item must contain a valid productId, productName, price and positive quantity."
-            });
-        }
-    }
-
-    // Calculate total amount
-    const totalAmount = items.reduce((total, item) => {
-        return total + (item.price * item.quantity);
-    }, 0);
-
-    // Create order
-    const newOrder = {
-        id: nextOrderId++,
-        customerName: customerName.trim(),
-        items,
-        totalAmount: Number(totalAmount.toFixed(2)),
-        status: "pending",
-        createdAt: new Date().toISOString()
-    };
-
-    orders.push(newOrder);
-
-    res.status(201).json({
-        message: "Order created successfully",
-        order: newOrder
-    });
-});
-
-// Update order status
-app.patch("/orders/:id/status", (req, res) => {
-    const id = Number(req.params.id);
-    const { status } = req.body;
-
-    const order = orders.find(o => o.id === id);
-
-    if (!order) {
-        return res.status(404).json({
-            message: "Order not found"
-        });
-    }
-
-    if (!allowedStatuses.includes(status)) {
-        return res.status(400).json({
-            message: "Invalid status",
-            allowedStatuses
-        });
-    }
-
-    order.status = status;
-    order.updatedAt = new Date().toISOString();
-
-    res.json({
-        message: "Order status updated successfully",
-        order
-    });
+  res.json({
+    message: "Order status updated",
+    order
+  });
 });
 
 // Delete order
 app.delete("/orders/:id", (req, res) => {
-    const id = Number(req.params.id);
+  const index = orders.findIndex(
+    o => o.id === Number(req.params.id)
+  );
 
-    const orderExists = orders.some(o => o.id === id);
-
-    if (!orderExists) {
-        return res.status(404).json({
-            message: "Order not found"
-        });
-    }
-
-    orders = orders.filter(o => o.id !== id);
-
-    res.json({
-        message: "Order deleted successfully"
+  if (index === -1) {
+    return res.status(404).json({
+      message: "Order not found"
     });
+  }
+
+  const deletedOrder = orders.splice(index, 1)[0];
+
+  res.json({
+    message: "Order deleted successfully",
+    order: deletedOrder
+  });
 });
 
-// Handle unknown endpoints
-app.use((req, res) => {
-    res.status(404).json({
-        message: "Endpoint not found"
-    });
-});
-
-// Handle invalid JSON
+// Handle invalid JSON and other errors
 app.use((err, req, res, next) => {
-    if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
-        return res.status(400).json({
-            message: "Invalid JSON request body"
-        });
-    }
+  if (err instanceof SyntaxError && err.status === 400) {
+    return res.status(400).json({
+      message: "Invalid JSON request body"
+    });
+  }
 
-    next(err);
+  console.error(err);
+
+  res.status(500).json({
+    message: "Internal server error"
+  });
 });
 
-// Start server
-app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Nisbuy Order Service running on port ${PORT}`);
+app.listen(PORT, () => {
+  console.log(`Nisbuy Order Service running on port ${PORT}`);
+  console.log(`Inventory URL: ${INVENTORY_URL}`);
 });
+
